@@ -5,8 +5,12 @@ A [Torn City](https://www.torn.com) userscript that builds a **per-member ranked
 - **War hits** — successful ranked-war attacks
 - **Outside hits** — successful non-war attacks made during the war window
 - **Respect** gained
+- **Assists / Failed** — own attacks that ended as an assist, or did not win
 - **Attacked / Hit / Defended** — how many times the enemy attacked that member, how many of those landed, and how many they fought off
 - **Turtle** — successful attacks on own faction members (turtling), and how many of those were hospitalizations
+- **Anon** — hits on the member by a hidden (stealthed) attacker outside the war
+
+All times are **Torn City Time (TCT = UTC)**, the same as in Torn.
 
 Works on desktop browsers (Tampermonkey / Violentmonkey) and inside **Torn PDA**.
 
@@ -31,16 +35,23 @@ The numbers are cross-checked against Torn's official report: per-member war-hit
 | **Outside hits** | Successful attacks during the war that did **not** count for the war |
 | **Total hits** | War + outside |
 | **Respect** | Respect gained from successful attacks |
-| **Attacked** | Times the enemy attacked this member |
+| **Assists** | Own attacks with the result `Assist` (another attacker made the final hit) |
+| **Failed** | Own attacks that did not win: `Lost`, `Stalemate`, `Escape`, `Timeout`, `Interrupted` |
+| **Attacked** | Times the enemy attacked this member (ranked-war attacks; stealthed ones included) |
 | **Hit** | Times the enemy's attack landed (member was beaten) |
 | **Defended** | Times the member fought the attacker off |
 | **Turtle** | Successful attacks on **own faction** members during the war (turtling), with the hospitalization count. These attacks are not counted in Outside hits or Attacked / Hit / Defended |
+| **Anon** | Successful non-war hits on this member by a stealthed attacker that the faction log does not name (Torn shows "Someone"). Possible turtle hits, or hits by players outside both factions |
+
+**Columns** (the chips above the table) turn each column on or off. The choice is saved in this browser and also applies to the CSV export.
+
+**Stealthed turtle hits.** For a stealthed attack Torn can hide the attacker from the defender. When the faction log shows a stealthed hit on one of your members without the attacker, the script checks your faction's outgoing attacks at that time (`filters=outgoing`). If the attacker is one of your members, the hit counts as Turtle; if not, it counts as Anon. This takes 1 extra API call per stealthed hit (at most 120 per report).
 
 Click any column header to sort. A totals row sums the whole faction.
 
 **Export CSV** (above the table) saves the table in the current sort order. In Torn PDA the button is **Copy table** and copies the table to the clipboard as tab-separated text (paste into a spreadsheet).
 
-**Until** (next to the war picker) sets the end time of the report: any time between the war start and the war end, or now for a running war. The default is the war end (or now). Only attacks up to this time count.
+**Until (TCT)** (next to the war picker) sets the end time of the report in Torn City Time: any time between the war start and the war end, or now for a running war. The default is the war end (or now). Only attacks up to this time count.
 
 **Running wars and earlier end times.** A running war has no official report yet, and the official report always covers the whole war. So for a running war, or for a finished war with an earlier **Until** time:
 
@@ -50,7 +61,7 @@ Click any column header to sort. A totals row sums the whole faction.
 
 **Turtle: include N min before war** (next to Generate) widens the window for the Turtle column only. Factions often start to turtle just before the war, so the enemy can't hit them in the first minutes. Set N, then generate the report again. Pre-war attacks count only for Turtle and show as `pre-war` in the attack list.
 
-Click any non-zero number to open the list of attacks behind it (time, attacker, defender, result, war/outside, respect, and a link to the Torn attack log). Click the number again to close the list.
+Click any non-zero number to open the list of attacks behind it (time in TCT, attacker, defender, result, war/outside/stealth, respect, and a link to the Torn attack log). Click the number again to close the list.
 
 ---
 
@@ -74,7 +85,6 @@ Get a key at **Settings → API** on torn.com. The key is stored only in your br
 ## Limitations
 
 - **Your faction only.** Torn only exposes your own faction's attack log. For the **enemy** you get a totals-only summary (attacks + score per member) from the official report — their per-attack detail isn't readable via the API.
-- **Finished wars only.** Ongoing wars are hidden — they have no final report and only a partial log.
 - **About the last year only.** Torn keeps roughly the last **365 days** of the faction attack log. Wars older than that return an empty log and can't be rebuilt into a report, so the picker only lists wars recent enough to fetch. The official score summary still exists for older wars, but the per-member hit/hit-back detail is gone.
 - **A full war is slow.** The attack log is read in pages of 100, paced to stay under Torn's 100-requests-per-minute ceiling. A busy war is a few thousand attacks (~30 pages, roughly 20–40 seconds). If Torn rate-limits (error 5) the fetch pauses 60 seconds with a visible countdown and resumes exactly where it stopped. Keep the panel open until it finishes.
 - **War vs outside** relies on Torn's `is_ranked_war` flag. It can be off by one or two attacks at the war boundary compared to the official tally (interrupted / assist edge cases).

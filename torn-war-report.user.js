@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn War Report
 // @namespace    https://github.com/eugene-torn-scripts/torn-war-report
-// @version      1.6.0
-// @description  Per-member ranked-war report for your faction — war hits, outside hits, respect, own-faction (turtle) hits, and how many times each member was hit back. Pick a finished or running war, and an end time to cut the report.
+// @version      1.7.0
+// @description  Per-member ranked-war report for your faction — war hits, outside hits, respect, assists, failed attacks, own-faction (turtle) hits incl. stealthed ones, and how many times each member was hit back. Pick a finished or running war and an end time in TCT; choose which columns to show.
 // @author       lannav
 // @match        https://www.torn.com/*
 // @grant        GM_xmlhttpRequest
@@ -70,7 +70,11 @@
     const LS = {
         apiKey: "twr_apiKey",
         turtleMinutes: "twr_turtleMinutes",
+        columns: "twr_columns",
     };
+
+    const FAILED_RESULTS = new Set(["Lost", "Stalemate", "Escape", "Timeout", "Interrupted", "None"]);
+    const MAX_STEALTH_LOOKUPS = 120;
 
     const IS_PDA = typeof PDA_httpGet === "function";
     const GM_XHR = (typeof GM_xmlhttpRequest !== "undefined") ? GM_xmlhttpRequest : null;
@@ -85,11 +89,8 @@
             if (n == null || !isFinite(n)) return "0";
             return Number(n).toLocaleString(undefined, { maximumFractionDigits: 0 });
         },
-        date(ts) { return new Date(ts * 1000).toLocaleDateString(); },
-        dateTime(ts) {
-            const d = new Date(ts * 1000);
-            return d.toLocaleDateString() + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-        },
+        date(ts) { return new Date(ts * 1000).toISOString().slice(0, 10); },
+        dateTime(ts) { return new Date(ts * 1000).toISOString().slice(0, 16).replace("T", " "); },
         dur(secs) {
             if (!secs || secs < 0) return "—";
             const h = Math.floor(secs / 3600);
@@ -152,15 +153,14 @@
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-    function toLocalInput(ts) {
-        const d = new Date(ts * 1000);
-        const p = (n) => String(n).padStart(2, "0");
-        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+    function toTctInput(ts) {
+        return new Date(ts * 1000).toISOString().slice(0, 16);
     }
 
-    function fromLocalInput(v) {
-        if (!v) return null;
-        const t = new Date(v).getTime();
+    function fromTctInput(v) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(v || "");
+        if (!m) return null;
+        const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
         return isFinite(t) ? Math.floor(t / 1000) : null;
     }
 
@@ -357,7 +357,10 @@
                 const before = byId.size;
                 const data = await this.api.get("/faction/attacks", params);
                 const batch = data.attacks || [];
-                for (const a of batch) byId.set(a.id, a);
+                for (const a of batch) {
+                    const prev = byId.get(a.id);
+                    if (!prev || (!prev.attacker && a.attacker)) byId.set(a.id, a);
+                }
                 page++;
                 onPage?.(page, byId.size);
                 // Torn keeps handing back a non-null `next` link even after the
@@ -371,6 +374,30 @@
                 params = nextParams;
             }
             return [...byId.values()];
+        }
+
+        async revealStealthed(attacks, ourFactionId, onStep) {
+            const ours = (p) => !!(p && p.faction && p.faction.id === ourFactionId);
+            const hidden = attacks.filter((a) => !a.attacker && ours(a.defender) && !a.is_ranked_war && WIN_RESULTS.has(a.result));
+            const byId = new Map(attacks.map((a) => [a.id, a]));
+            const todo = hidden.slice(0, MAX_STEALTH_LOOKUPS);
+            let found = 0;
+            const done = new Set();
+            for (let i = 0; i < todo.length; i++) {
+                const a = todo[i];
+                if (done.has(a.id)) continue;
+                onStep?.(i + 1, todo.length);
+                const d = await this.api.get("/faction/attacks", { filters: "outgoing", limit: ATTACKS_PAGE_LIMIT, sort: "ASC", from: a.started - 1, to: a.started + 60 });
+                for (const o of d.attacks || []) {
+                    const t = byId.get(o.id);
+                    if (!t || t.attacker || !o.attacker) continue;
+                    t.attacker = o.attacker;
+                    done.add(o.id);
+                    found++;
+                }
+                done.add(a.id);
+            }
+            return { hidden: hidden.length, checked: todo.length, found };
         }
 
         // Reduce report + attack log into per-member rows for our side, plus
@@ -396,9 +423,10 @@
                     r = {
                         id, name: name || String(id), level: level || 0,
                         warHits: 0, warAtt: 0, outHits: 0, outAtt: 0, respect: 0,
+                        assists: 0, failed: 0,
                         faced: 0, hitBack: 0, defended: 0,
-                        ownHits: 0, ownHosps: 0,
-                        lists: { war: [], outside: [], faced: [], own: [] },
+                        ownHits: 0, ownHosps: 0, anonHits: 0,
+                        lists: { war: [], outside: [], assist: [], failed: [], faced: [], own: [], anon: [] },
                     };
                     rows.set(id, r);
                 }
@@ -419,10 +447,11 @@
                 const atkOurs = !!(atk && atk.faction && atk.faction.id === ourFactionId);
                 const defOurs = !!(def && def.faction && def.faction.id === ourFactionId);
                 const preWar = warStart != null && a.started < warStart;
-                if (preWar && !(atkOurs && defOurs)) continue;
+                const anon = !atk && defOurs && !a.is_ranked_war;
+                if (preWar && !(atkOurs && defOurs) && !anon) continue;
                 const item = {
                     code: a.code, started: a.started, result: a.result, win, preWar,
-                    war: !!a.is_ranked_war, respect: a.respect_gain || 0,
+                    war: !!a.is_ranked_war, respect: a.respect_gain || 0, stealth: !!a.is_stealthed,
                     atk: atk ? { id: atk.id, name: atk.name } : null,
                     def: def ? { id: def.id, name: def.name } : null,
                 };
@@ -432,6 +461,15 @@
                     if (win) r.ownHits++;
                     if (a.result === "Hospitalized") r.ownHosps++;
                     if (win) r.lists.own.push(item);
+                    continue;
+                }
+
+                if (anon) {
+                    if (win) {
+                        const r = row(def.id, def.name, def.level);
+                        r.anonHits++;
+                        r.lists.anon.push(item);
+                    }
                     continue;
                 }
 
@@ -445,6 +483,8 @@
                         if (win) r.outHits++;
                     }
                     if (win) r.lists[a.is_ranked_war ? "war" : "outside"].push(item);
+                    if (a.result === "Assist") { r.assists++; r.lists.assist.push(item); }
+                    else if (FAILED_RESULTS.has(a.result)) { r.failed++; r.lists.failed.push(item); }
                     if (win && typeof a.respect_gain === "number") r.respect += a.respect_gain;
                     if (win && a.is_ranked_war) ourWarRespect += a.respect_gain || 0;
                 }
@@ -456,7 +496,8 @@
                     enemyTally.set(atk.id, t);
                 }
 
-                if (defOurs) {
+                const fromEnemy = !!a.is_ranked_war || !!(atk && atk.faction && atk.faction.id === enemyReport.id);
+                if (defOurs && fromEnemy) {
                     const r = row(def.id, def.name, def.level);
                     r.faced++;
                     r.lists.faced.push(item);
@@ -754,10 +795,42 @@
 #twr-body table.twr-dt{width:100%}
 #twr-body table.twr-dt th{position:static;cursor:default;background:#1e1e1e}
 #twr-body table.twr-dt td,#twr-body table.twr-dt th{text-align:left;padding:3px 10px}
+#twr-panel .twr-cols{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin:0 0 8px;font-size:11px;color:#888}
+#twr-panel .twr-col-chip{cursor:pointer;padding:3px 8px;border-radius:3px;user-select:none;display:inline-flex;align-items:center;background:#333;border:1px solid #444;color:#888}
+#twr-panel .twr-col-chip input{display:none}
+#twr-panel .twr-col-chip span{color:inherit}
+#twr-panel .twr-col-chip.twr-on{background:#1a3a4a;border-color:#4fc3f7;color:#4fc3f7}
+#twr-panel .twr-col-chip:hover{border-color:#888}
 #twr-body a.twr-a{color:#8ab4f8;text-decoration:none}
 .twr-win{color:#8fe08f}
 .twr-loss{color:#e08f8f}
 `;
+
+    const COLUMNS = [
+        { k: "war", label: "War hits", hint: "Successful ranked-war attacks", val: (x) => x.warHits },
+        { k: "outside", label: "Outside hits", hint: "Successful non-war attacks during the war window", val: (x) => x.outHits },
+        { k: "total", label: "Total hits", hint: "War + outside successful attacks", val: (x) => x.warHits + x.outHits },
+        { k: "respect", label: "Respect", hint: "Respect gained from successful attacks", val: (x) => x.respect,
+            html: (x) => fmt.respect(x.respect), csv: (x) => [Math.round(x.respect * 100) / 100] },
+        { k: "assists", label: "Assists", hint: "Own attacks that ended as an assist (someone else made the final hit)", val: (x) => x.assists },
+        { k: "failed", label: "Failed", hint: "Own attacks that did not win: Lost, Stalemate, Escape, Timeout, Interrupted", val: (x) => x.failed },
+        { k: "faced", label: "Attacked", hint: "Times the enemy attacked this member (ranked-war attacks, stealthed ones included)", val: (x) => x.faced },
+        { k: "hitback", label: "Hit", hint: "Times the enemy successfully hit this member", val: (x) => x.hitBack },
+        { k: "defended", label: "Defended", hint: "Times this member fought off an enemy attacker", val: (x) => x.defended },
+        { k: "own", label: "Turtle", hint: "Successful attacks on own faction members (turtling) / of those, hospitalizations. Stealthed ones are included when the faction log shows the attacker.",
+            val: (x) => x.ownHits,
+            html: (x) => `${fmt.num(x.ownHits)}${x.ownHosps ? ` <span class="twr-sub">/ ${fmt.num(x.ownHosps)} hosp</span>` : ""}`,
+            csvHead: ["Turtle hits", "Turtle hosps"], csv: (x) => [x.ownHits, x.ownHosps] },
+        { k: "anon", label: "Anon", hint: "Successful non-war hits on this member by a hidden (stealthed) attacker — shown as 'someone'. Possible turtle hits whose attacker the faction log does not show.", val: (x) => x.anonHits },
+    ];
+
+    function loadColumns() {
+        let saved = {};
+        try { saved = JSON.parse(localStorage.getItem(LS.columns) || "{}") || {}; } catch { saved = {}; }
+        const vis = {};
+        for (const c of COLUMNS) vis[c.k] = saved[c.k] !== false;
+        return vis;
+    }
 
     class UI {
         constructor(svc) {
@@ -774,6 +847,7 @@
             this.detail = null;
             this.turtleMinutes = Math.max(0, parseInt(localStorage.getItem(LS.turtleMinutes), 10) || 0);
             this.endByWar = {};
+            this.columns = loadColumns();
             this._el = null;
             this._cooldownTimer = null;
         }
@@ -966,6 +1040,7 @@
                 <button class="twr-btn" id="twr-key-change">Change key</button>
                 <button class="twr-btn" id="twr-key-remove">Remove key</button>
                 <div class="twr-note">
+                    All times are Torn City Time (TCT = UTC), the same as in Torn.
                     Finished and running wars are listed. A running war has no official report yet,
                     so its scores come from the live war list and the enemy section is built from
                     the enemy's war hits on your members. The same happens when you choose an
@@ -996,8 +1071,8 @@
             body.innerHTML = `
                 <div class="twr-controls">
                     <select id="twr-war">${opts}</select>
-                    <label class="twr-sub" title="Count only attacks up to this time (your local time). Any time between the war start and the war end, or now for a running war.">
-                        Until
+                    <label class="twr-sub" title="Count only attacks up to this time, in Torn City Time (TCT = UTC). Any time between the war start and the war end, or now for a running war.">
+                        Until (TCT)
                         <input type="datetime-local" id="twr-end" step="60">
                     </label>
                     <label class="twr-sub" title="Count own-faction hits (turtling) from this many minutes before the war started">
@@ -1024,16 +1099,16 @@
                 const w = wars.find((x) => String(x.id) === String(this.selectedWarId));
                 if (!w) return;
                 const max = this._maxEnd(w);
-                endInput.min = toLocalInput(w.start);
-                endInput.max = toLocalInput(max);
-                endInput.value = toLocalInput(this._cutFor(w));
+                endInput.min = toTctInput(w.start);
+                endInput.max = toTctInput(max);
+                endInput.value = toTctInput(this._cutFor(w));
             };
             syncEnd();
             sel.addEventListener("change", () => { this.selectedWarId = sel.value; syncEnd(); });
             endInput.addEventListener("change", () => {
                 const w = wars.find((x) => String(x.id) === String(this.selectedWarId));
                 if (!w) return;
-                const t = fromLocalInput(endInput.value);
+                const t = fromTctInput(endInput.value);
                 if (t == null) delete this.endByWar[w.id];
                 else this.endByWar[w.id] = Math.min(Math.max(t, w.start), this._maxEnd(w));
                 syncEnd();
@@ -1119,6 +1194,10 @@
                     this.setStatus(`Page ${page} · ${fmt.num(total)} attacks…`);
                 });
 
+                const stealth = await this.svc.revealStealthed(fetched.filter((a) => a.started <= cut), this.svc.ourFaction.id, (i, n) => {
+                    this._showProgress(`Checking stealthed hits on your members — <b>${i}</b> of <b>${n}</b>…`, Math.round(i / n * 100), false);
+                    this.setStatus(`Stealthed hits ${i}/${n}…`);
+                });
                 const attacks = fetched.filter((a) => a.started >= war.start && a.started <= cut);
                 if (attacks.length === 0 && full) {
                     this.genError = "expired";
@@ -1142,6 +1221,7 @@
                 this.result._partial = !war.running && !full;
                 this.result._warEnd = war.end;
                 this.result._turtleMinutes = turtleMinutes;
+                this.result._stealth = stealth;
                 this.result._elapsed = Math.round((Date.now() - t0) / 1000);
                 this.setStatus(`Done — ${fmt.num(attacks.length)} attacks in ${this.result._elapsed}s.`);
             } catch (e) {
@@ -1165,15 +1245,10 @@
             const val = (r) => {
                 switch (key) {
                     case "name": return r.name.toLowerCase();
-                    case "war": return r.warHits;
-                    case "outside": return r.outHits;
-                    case "total": return r.warHits + r.outHits;
-                    case "respect": return r.respect;
-                    case "faced": return r.faced;
-                    case "hitback": return r.hitBack;
-                    case "defended": return r.defended;
-                    case "own": return r.ownHits;
-                    default: return r.warHits + r.outHits;
+                    default: {
+                        const c = COLUMNS.find((x) => x.k === key) || COLUMNS.find((x) => x.k === "total");
+                        return c.val(r);
+                    }
                 }
             };
             return [...rows].sort((a, b) => {
@@ -1187,13 +1262,12 @@
         _exportCSV() {
             const r = this.result;
             if (!r) return;
-            const headers = ["Member", "ID", "Level", "War hits", "Outside hits", "Total hits", "Respect",
-                "Attacked", "Hit", "Defended", "Turtle hits", "Turtle hosps"];
+            const cols = this._visibleColumns();
+            const headers = ["Member", "ID", "Level", ...cols.flatMap((c) => c.csvHead || [c.label])];
             const rows = this._sortRows(r.our.rows).map((x) => [
-                x.name, x.id, x.level || "", x.warHits, x.outHits, x.warHits + x.outHits,
-                Math.round(x.respect * 100) / 100, x.faced, x.hitBack, x.defended, x.ownHits, x.ownHosps,
+                x.name, x.id, x.level || "", ...cols.flatMap((c) => c.csv ? c.csv(x) : [c.val(x)]),
             ]);
-            const until = r._partial || r._running ? "-until-" + new Date(r._cut * 1000).toISOString().slice(0, 16).replace(/[-:T]/g, "") : "";
+            const until = r._partial || r._running ? "-until-" + new Date(r._cut * 1000).toISOString().slice(0, 16).replace(/[-:T]/g, "") + "TCT" : "";
             downloadCSV(`war-report-${r._warId}${until}.csv`, headers, rows);
         }
 
@@ -1204,6 +1278,9 @@
                 case "outside": return L.outside;
                 case "total": return [...L.war, ...L.outside];
                 case "respect": return [...L.war, ...L.outside].filter((a) => a.respect > 0);
+                case "assists": return L.assist;
+                case "failed": return L.failed;
+                case "anon": return L.anon;
                 case "faced": return L.faced;
                 case "hitback": return L.faced.filter((a) => a.win);
                 case "defended": return L.faced.filter((a) => !a.win);
@@ -1223,20 +1300,24 @@
                     <td>${who(a.atk)}</td>
                     <td>${who(a.def)}</td>
                     <td class="${a.win ? "twr-win" : "twr-loss"}">${escapeHtml(a.result)}</td>
-                    <td>${a.preWar ? "pre-war" : a.war ? "war" : "outside"}</td>
+                    <td>${a.preWar ? "pre-war" : a.war ? "war" : "outside"}${a.stealth ? ` <span class="twr-sub">stealth</span>` : ""}</td>
                     <td>${a.respect ? a.respect.toFixed(2) : "—"}</td>
                     <td><a class="twr-a" href="https://www.torn.com/loader.php?sid=attackLog&ID=${encodeURIComponent(a.code)}" target="_blank">log</a></td>
                 </tr>`).join("");
             return `
-                <tr class="twr-detail"><td colspan="9"><div class="twr-dt-wrap">
+                <tr class="twr-detail"><td colspan="${this._visibleColumns().length + 1}"><div class="twr-dt-wrap">
                     <table class="twr-dt">
                         <thead><tr>
-                            <th>Time</th><th>Attacker</th><th>Defender</th><th>Result</th>
+                            <th>Time (TCT)</th><th>Attacker</th><th>Defender</th><th>Result</th>
                             <th>Type</th><th>Respect</th><th></th>
                         </tr></thead>
                         <tbody>${rows}</tbody>
                     </table>
                 </div></td></tr>`;
+        }
+
+        _visibleColumns() {
+            return COLUMNS.filter((c) => this.columns[c.k]);
         }
 
         _renderResult(host) {
@@ -1245,21 +1326,27 @@
             const won = r._running ? "running" : r.winner == null ? "draw" : (r.winner === our.id ? "won" : "lost");
             const badge = won === "running" ? "RUNNING" : won === "won" ? "WON" : won === "lost" ? "LOST" : "DRAW";
             const scoreNote = r.logMode ? (r.liveScores ? "live score" : "score from attack log") : "";
-            const windowText = r._running
+            const windowText = (r._running
                 ? `${fmt.dateTime(r.start)} → now (${fmt.dateTime(r._cut)}) · ${fmt.dur(r._cut - r.start)} so far`
                 : r._partial
                     ? `${fmt.dateTime(r.start)} → <b>${fmt.dateTime(r._cut)}</b> · ${fmt.dur(r._cut - r.start)} of ${fmt.dur(r._warEnd - r.start)} (war ended ${fmt.dateTime(r._warEnd)})`
-                    : `${fmt.dateTime(r.start)} → ${fmt.dateTime(r.end)} · ${fmt.dur(r.end - r.start)}`;
+                    : `${fmt.dateTime(r.start)} → ${fmt.dateTime(r.end)} · ${fmt.dur(r.end - r.start)}`) + " TCT";
+            const st = r._stealth;
+            const stealthText = st && st.hidden
+                ? ` · ${fmt.num(st.hidden)} stealthed hits on members, ${fmt.num(st.found)} matched to own members${st.checked < st.hidden ? ` (checked first ${fmt.num(st.checked)})` : ""}`
+                : "";
 
+            const cols = this._visibleColumns();
+            if (this.sortBy !== "name" && !cols.some((c) => c.k === this.sortBy)) {
+                this.sortBy = cols.some((c) => c.k === "total") ? "total" : "name";
+                this.sortDir = this.sortBy === "name" ? "asc" : "desc";
+            }
+            if (this.detail && !cols.some((c) => c.k === this.detail.key)) this.detail = null;
             const rows = this._sortRows(our.rows);
-            const tot = our.rows.reduce((acc, x) => {
-                acc.warHits += x.warHits; acc.outHits += x.outHits; acc.respect += x.respect;
-                acc.faced += x.faced; acc.hitBack += x.hitBack; acc.defended += x.defended;
-                acc.ownHits += x.ownHits; acc.ownHosps += x.ownHosps;
-                return acc;
-            }, { warHits: 0, outHits: 0, respect: 0, faced: 0, hitBack: 0, defended: 0, ownHits: 0, ownHosps: 0 });
-            const own = (hits, hosps) =>
-                `${fmt.num(hits)}${hosps ? ` <span class="twr-sub">/ ${fmt.num(hosps)} hosp</span>` : ""}`;
+            const SUM = ["warHits", "outHits", "respect", "assists", "failed", "faced", "hitBack", "defended", "ownHits", "ownHosps", "anonHits"];
+            const tot = { name: "Total" };
+            for (const f of SUM) tot[f] = our.rows.reduce((acc, x) => acc + (x[f] || 0), 0);
+            const show = (c, x) => c.html ? c.html(x) : fmt.num(c.val(x));
 
             const arrow = (k) => this.sortBy === k ? (this.sortDir === "asc" ? " ▲" : " ▼") : "";
             const th = (k, label, hint) =>
@@ -1275,14 +1362,7 @@
             const bodyRows = rows.map((x) => `
                 <tr class="twr-row">
                     <td>${escapeHtml(x.name)} <span class="twr-sub">L${x.level || "?"}</span></td>
-                    ${cell(x, "war", fmt.num(x.warHits))}
-                    ${cell(x, "outside", fmt.num(x.outHits))}
-                    ${cell(x, "total", fmt.num(x.warHits + x.outHits))}
-                    ${cell(x, "respect", fmt.respect(x.respect))}
-                    ${cell(x, "faced", fmt.num(x.faced))}
-                    ${cell(x, "hitback", fmt.num(x.hitBack))}
-                    ${cell(x, "defended", fmt.num(x.defended))}
-                    ${cell(x, "own", own(x.ownHits, x.ownHosps))}
+                    ${cols.map((c) => cell(x, c.k, show(c, x))).join("")}
                 </tr>${this.detail && this.detail.id === x.id ? this._renderDetail(x, this.detail.key) : ""}`).join("");
 
             const enemyRows = [...enemy.rows]
@@ -1300,35 +1380,24 @@
                     <span class="twr-score">${escapeHtml(our.name)} ${fmt.num(our.score)}
                         &ndash; ${fmt.num(enemy.score)} ${escapeHtml(enemy.name)}${scoreNote ? ` <span class="twr-sub">(${scoreNote})</span>` : ""}</span>
                     <span class="twr-sub">${windowText}${r.forfeit ? " · forfeit" : ""}
-                        · ${fmt.num(r._attackCount)} attacks read${r._turtleMinutes ? ` · turtle from ${r._turtleMinutes} min before` : ""}</span>
+                        · ${fmt.num(r._attackCount)} attacks read${r._turtleMinutes ? ` · turtle from ${r._turtleMinutes} min before` : ""}${stealthText}</span>
                 </div>
 
                 <div class="twr-sech twr-sech-row">Your faction — per member
                     <button class="twr-btn" id="twr-export">${IS_PDA ? "Copy table" : "Export CSV"}</button>
                 </div>
+                <div class="twr-cols" id="twr-cols">Columns:
+                    ${COLUMNS.map((c) => `<label class="twr-col-chip${this.columns[c.k] ? " twr-on" : ""}" title="${escapeHtml(c.hint)}"><input type="checkbox" data-col="${c.k}" ${this.columns[c.k] ? "checked" : ""}><span>${escapeHtml(c.label)}</span></label>`).join("")}
+                </div>
                 <table id="twr-our">
                     <thead><tr>
                         ${th("name", "Member")}
-                        ${th("war", "War hits", "Successful ranked-war attacks")}
-                        ${th("outside", "Outside hits", "Successful non-war attacks during the war window")}
-                        ${th("total", "Total hits", "War + outside successful attacks")}
-                        ${th("respect", "Respect", "Respect gained from successful attacks")}
-                        ${th("faced", "Attacked", "Times this member was attacked by the enemy")}
-                        ${th("hitback", "Hit", "Times the enemy successfully hit this member")}
-                        ${th("defended", "Defended", "Times this member fought off the attacker")}
-                        ${th("own", "Turtle", "Successful attacks on own faction members (turtling) / of those, hospitalizations")}
+                        ${cols.map((c) => th(c.k, c.label, escapeHtml(c.hint))).join("")}
                     </tr></thead>
                     <tbody>${bodyRows}</tbody>
                     <tfoot><tr class="twr-total">
                         <td>Total (${our.rows.length})</td>
-                        <td>${fmt.num(tot.warHits)}</td>
-                        <td>${fmt.num(tot.outHits)}</td>
-                        <td>${fmt.num(tot.warHits + tot.outHits)}</td>
-                        <td>${fmt.respect(tot.respect)}</td>
-                        <td>${fmt.num(tot.faced)}</td>
-                        <td>${fmt.num(tot.hitBack)}</td>
-                        <td>${fmt.num(tot.defended)}</td>
-                        <td>${own(tot.ownHits, tot.ownHosps)}</td>
+                        ${cols.map((c) => `<td>${show(c, tot)}</td>`).join("")}
                     </tr></tfoot>
                 </table>
 
@@ -1346,6 +1415,14 @@
                 </table>`;
 
             host.querySelector("#twr-export").addEventListener("click", () => this._exportCSV());
+
+            host.querySelectorAll("#twr-cols input[data-col]").forEach((cb) => {
+                cb.addEventListener("change", () => {
+                    this.columns[cb.dataset.col] = cb.checked;
+                    try { localStorage.setItem(LS.columns, JSON.stringify(this.columns)); } catch { }
+                    this._renderResult(host);
+                });
+            });
 
             host.querySelectorAll("#twr-our td.twr-click").forEach((td) => {
                 td.addEventListener("click", () => {
