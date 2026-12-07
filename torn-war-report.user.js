@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn War Report
 // @namespace    https://github.com/eugene-torn-scripts/torn-war-report
-// @version      1.5.0
-// @description  Per-member ranked-war report for your faction — war hits, outside hits, respect, own-faction (turtle) hits, and how many times each member was hit back. Pick any of your faction's finished wars.
+// @version      1.6.0
+// @description  Per-member ranked-war report for your faction — war hits, outside hits, respect, own-faction (turtle) hits, and how many times each member was hit back. Pick a finished or running war, and an end time to cut the report.
 // @author       lannav
 // @match        https://www.torn.com/*
 // @grant        GM_xmlhttpRequest
@@ -39,7 +39,7 @@
     //  CONSTANTS & CONFIG
     // ════════════════════════════════════════════════════════════
 
-    const VERSION = "1.5.0";
+    const VERSION = "1.6.0";
 
     const API_BASE = "https://api.torn.com/v2";
     // Pace requests well under Torn's 100/min ceiling. A full war is many
@@ -151,6 +151,18 @@
     }
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    function toLocalInput(ts) {
+        const d = new Date(ts * 1000);
+        const p = (n) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+    }
+
+    function fromLocalInput(v) {
+        if (!v) return null;
+        const t = new Date(v).getTime();
+        return isFinite(t) ? Math.floor(t / 1000) : null;
+    }
 
     function escapeHtml(s) {
         return String(s ?? "").replace(/[&<>"']/g, (c) =>
@@ -290,30 +302,44 @@
             return this.ourFaction;
         }
 
-        // Ranked-war history for our faction (Public scope). Only wars that
-        // have concluded (end > 0) are usable — an ongoing war has no final
-        // report and only a partial attack log.
+        // Ranked-war history for our faction (Public scope). A running war
+        // (end 0) is listed too: it has no official report yet, so its report
+        // is built from the attack log and the live scores in this list.
         async loadWars() {
             const our = await this.loadOurFaction();
             const d = await this.api.get("/faction/rankedwars", { limit: 100, sort: "DESC" });
-            const cutoff = Math.floor(Date.now() / 1000) - ATTACK_RETENTION_DAYS * 86400;
+            const now = Math.floor(Date.now() / 1000);
+            const cutoff = now - ATTACK_RETENTION_DAYS * 86400;
             const wars = (d.rankedwars || [])
-                .filter((w) => w.end && w.end > 0)
-                .filter((w) => w.start >= cutoff)
+                .filter((w) => w.start >= cutoff && w.start <= now)
                 .map((w) => {
                     const enemy = (w.factions || []).find((f) => f.id !== our.id) || {};
-                    const outcome = w.winner == null ? "draw"
+                    const us = (w.factions || []).find((f) => f.id === our.id) || {};
+                    const running = !(w.end && w.end > 0);
+                    const outcome = running ? "running" : w.winner == null ? "draw"
                         : (w.winner === our.id ? "won" : "lost");
                     return {
                         id: w.id,
                         start: w.start,
-                        end: w.end,
+                        end: running ? null : w.end,
+                        running,
                         enemyId: enemy.id,
                         enemyName: enemy.name || "Unknown",
+                        ourScore: us.score,
+                        enemyScore: enemy.score,
                         outcome,
                     };
                 });
             return wars;
+        }
+
+        async loadMembers(factionId) {
+            try {
+                const d = await this.api.get(factionId ? `/faction/${factionId}/members` : "/faction/members");
+                return (d.members || []).map((m) => ({ id: m.id, name: m.name, level: m.level }));
+            } catch (e) {
+                return [];
+            }
         }
 
         async loadReport(warId) {
@@ -348,10 +374,20 @@
         }
 
         // Reduce report + attack log into per-member rows for our side, plus
-        // an enemy summary (report-only — their attack log isn't readable).
-        aggregate(report, attacks, ourFactionId, warStart) {
-            const ourReport = (report.factions || []).find((f) => f.id === ourFactionId) || { members: [] };
-            const enemyReport = (report.factions || []).find((f) => f.id !== ourFactionId) || { members: [] };
+        // an enemy summary. With the full window of a finished war the enemy
+        // summary is the official report; for a running war or an earlier end
+        // time it is rebuilt from the enemy's war hits on our members.
+        aggregate(report, attacks, ourFactionId, warStart, opts) {
+            const o = opts || {};
+            const endTs = o.endTs || Infinity;
+            const logMode = !!o.logMode || !report;
+            const reportFactions = (report && report.factions) || [];
+            const ourReport = reportFactions.find((f) => f.id === ourFactionId)
+                || { id: ourFactionId, name: o.ourName, members: o.ourMembers || [] };
+            const enemyReport = reportFactions.find((f) => f.id !== ourFactionId)
+                || { id: o.war && o.war.enemyId, name: o.war && o.war.enemyName, members: o.enemyMembers || [] };
+            const enemyTally = new Map();
+            let ourWarRespect = 0;
 
             const rows = new Map(); // memberId -> row
             const row = (id, name, level) => {
@@ -376,6 +412,7 @@
             for (const m of ourReport.members || []) row(m.id, m.name, m.level);
 
             for (const a of attacks) {
+                if (a.started > endTs) continue;
                 const atk = a.attacker;
                 const def = a.defender;
                 const win = WIN_RESULTS.has(a.result);
@@ -409,6 +446,14 @@
                     }
                     if (win) r.lists[a.is_ranked_war ? "war" : "outside"].push(item);
                     if (win && typeof a.respect_gain === "number") r.respect += a.respect_gain;
+                    if (win && a.is_ranked_war) ourWarRespect += a.respect_gain || 0;
+                }
+
+                if (defOurs && win && a.is_ranked_war && atk && atk.faction && atk.faction.id === enemyReport.id) {
+                    const t = enemyTally.get(atk.id) || { id: atk.id, name: atk.name, level: atk.level, attacks: 0, score: 0 };
+                    t.attacks++;
+                    t.score += a.respect_gain || 0;
+                    enemyTally.set(atk.id, t);
                 }
 
                 if (defOurs) {
@@ -422,23 +467,36 @@
 
             const ourRows = [...rows.values()];
 
-            const enemyRows = (enemyReport.members || []).map((m) => ({
-                id: m.id, name: m.name, level: m.level, attacks: m.attacks, score: m.score,
-            }));
+            let enemyRows;
+            let ourScore = ourReport.score;
+            let enemyScore = enemyReport.score;
+            if (logMode) {
+                const byId = new Map((enemyReport.members || []).map((m) => [m.id, { id: m.id, name: m.name, level: m.level, attacks: 0, score: 0 }]));
+                for (const t of enemyTally.values()) byId.set(t.id, { ...(byId.get(t.id) || {}), ...t });
+                enemyRows = [...byId.values()];
+                ourScore = o.liveScores ? o.liveScores.our : Math.round(ourWarRespect);
+                enemyScore = o.liveScores ? o.liveScores.enemy : Math.round(enemyRows.reduce((s2, m) => s2 + m.score, 0));
+            } else {
+                enemyRows = (enemyReport.members || []).map((m) => ({
+                    id: m.id, name: m.name, level: m.level, attacks: m.attacks, score: m.score,
+                }));
+            }
 
             return {
                 our: {
                     id: ourReport.id, name: ourReport.name,
-                    score: ourReport.score, attacks: ourReport.attacks, rows: ourRows,
+                    score: ourScore, attacks: ourReport.attacks, rows: ourRows,
                 },
                 enemy: {
                     id: enemyReport.id, name: enemyReport.name,
-                    score: enemyReport.score, attacks: enemyReport.attacks, rows: enemyRows,
+                    score: enemyScore, attacks: enemyReport.attacks, rows: enemyRows,
                 },
-                winner: report.winner,
-                forfeit: report.forfeit,
-                start: report.start,
-                end: report.end,
+                logMode,
+                liveScores: !!o.liveScores,
+                winner: report ? report.winner : null,
+                forfeit: report ? report.forfeit : false,
+                start: report ? report.start : warStart,
+                end: report ? report.end : endTs,
             };
         }
     }
@@ -666,6 +724,7 @@
 .twr-badge.won{background:#1e4620;color:#8fe08f}
 .twr-badge.lost{background:#4a1e1e;color:#e08f8f}
 .twr-badge.draw{background:#3a3a3a;color:#ccc}
+.twr-badge.running{background:#1e3a5a;color:#8fc0e0}
 .twr-sub{color:#888;font-size:11px}
 .twr-sech{margin:18px 0 6px;font-size:13px;color:#c0392b}
 .twr-status{font-size:11px;color:#888;padding:4px 16px;border-top:1px solid #333;background:#141414}
@@ -685,6 +744,7 @@
 .twr-sech-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .twr-sech-row .twr-btn{font-size:11px;padding:4px 10px}
 .twr-controls input[type=number]{width:60px;background:#141414;color:#ddd;border:1px solid #333;padding:5px 6px;border-radius:4px;margin:0 4px}
+.twr-controls input[type=datetime-local]{background:#141414;color:#ddd;border:1px solid #333;padding:5px 6px;border-radius:4px;margin:0 4px;color-scheme:dark}
 #twr-toast{position:fixed;bottom:60px;left:50%;transform:translateX(-50%);color:#fff;padding:8px 16px;border-radius:6px;font:13px system-ui,sans-serif;z-index:2147483647;transition:opacity 0.4s}
 #twr-body td.twr-click{cursor:pointer;text-decoration:underline dotted #666;text-underline-offset:3px}
 #twr-body td.twr-click:hover{color:#fff}
@@ -713,6 +773,7 @@
             this.sortDir = "desc";
             this.detail = null;
             this.turtleMinutes = Math.max(0, parseInt(localStorage.getItem(LS.turtleMinutes), 10) || 0);
+            this.endByWar = {};
             this._el = null;
             this._cooldownTimer = null;
         }
@@ -826,7 +887,8 @@
                 try {
                     await this.svc.loadOurFaction();
                     this.wars = await this.svc.loadWars();
-                    this.setStatus(`${this.wars.length} finished war(s) available for ${this.svc.ourFaction.name}.`);
+                    const running = this.wars.filter((w) => w.running).length;
+                    this.setStatus(`${this.wars.length} war(s) available for ${this.svc.ourFaction.name}${running ? ` (${running} running)` : ""}.`);
                 } catch (e) {
                     this.wars = [];
                     this._renderLoadError(e);
@@ -904,9 +966,10 @@
                 <button class="twr-btn" id="twr-key-change">Change key</button>
                 <button class="twr-btn" id="twr-key-remove">Remove key</button>
                 <div class="twr-note">
-                    Only your faction's <b>finished</b> wars are listed. Ongoing wars are hidden
-                    because they have no final report yet. Enemy attack logs aren't readable via the
-                    API, so the enemy section is a totals-only summary.
+                    Finished and running wars are listed. A running war has no official report yet,
+                    so its scores come from the live war list and the enemy section is built from
+                    the enemy's war hits on your members. The same happens when you choose an
+                    earlier end time ("Until") for a finished war.
                 </div>`;
             body.querySelector("#twr-key-change").addEventListener("click", () => {
                 KeyResolver.clear(); this.api.setKey(""); this.wars = null; this.render();
@@ -920,11 +983,11 @@
         _renderReport(body) {
             const wars = this.wars || [];
             if (wars.length === 0) {
-                body.innerHTML = `<div class="twr-empty">No finished ranked wars found for your faction.</div>`;
+                body.innerHTML = `<div class="twr-empty">No ranked wars found for your faction.</div>`;
                 return;
             }
             const opts = wars.map((w) => {
-                const tag = w.outcome === "won" ? "W" : w.outcome === "lost" ? "L" : "D";
+                const tag = w.running ? "RUNNING" : w.outcome === "won" ? "W" : w.outcome === "lost" ? "L" : "D";
                 const label = `vs ${w.enemyName} · ${fmt.date(w.start)} · ${tag}`;
                 const sel = String(w.id) === String(this.selectedWarId) ? "selected" : "";
                 return `<option value="${w.id}" ${sel}>${escapeHtml(label)}</option>`;
@@ -933,6 +996,10 @@
             body.innerHTML = `
                 <div class="twr-controls">
                     <select id="twr-war">${opts}</select>
+                    <label class="twr-sub" title="Count only attacks up to this time (your local time). Any time between the war start and the war end, or now for a running war.">
+                        Until
+                        <input type="datetime-local" id="twr-end" step="60">
+                    </label>
                     <label class="twr-sub" title="Count own-faction hits (turtling) from this many minutes before the war started">
                         Turtle: include
                         <input type="number" id="twr-turtle-min" min="0" max="1440" step="1" value="${this.turtleMinutes}">
@@ -952,7 +1019,25 @@
             const sel = body.querySelector("#twr-war");
             if (!this.selectedWarId && wars.length) this.selectedWarId = wars[0].id;
             sel.value = String(this.selectedWarId);
-            sel.addEventListener("change", () => { this.selectedWarId = sel.value; });
+            const endInput = body.querySelector("#twr-end");
+            const syncEnd = () => {
+                const w = wars.find((x) => String(x.id) === String(this.selectedWarId));
+                if (!w) return;
+                const max = this._maxEnd(w);
+                endInput.min = toLocalInput(w.start);
+                endInput.max = toLocalInput(max);
+                endInput.value = toLocalInput(this._cutFor(w));
+            };
+            syncEnd();
+            sel.addEventListener("change", () => { this.selectedWarId = sel.value; syncEnd(); });
+            endInput.addEventListener("change", () => {
+                const w = wars.find((x) => String(x.id) === String(this.selectedWarId));
+                if (!w) return;
+                const t = fromLocalInput(endInput.value);
+                if (t == null) delete this.endByWar[w.id];
+                else this.endByWar[w.id] = Math.min(Math.max(t, w.start), this._maxEnd(w));
+                syncEnd();
+            });
             const tm = body.querySelector("#twr-turtle-min");
             tm.addEventListener("change", () => {
                 const v = Math.min(1440, Math.max(0, parseInt(tm.value, 10) || 0));
@@ -964,6 +1049,18 @@
 
             if (this.result) this._renderResult(body.querySelector("#twr-result"));
             else if (this.genError) this._renderGenError(body.querySelector("#twr-result"));
+        }
+
+        _maxEnd(w) {
+            return w.running ? Math.floor(Date.now() / 1000) : w.end;
+        }
+
+        _cutFor(w) {
+            const max = this._maxEnd(w);
+            const chosen = this.endByWar[w.id];
+            if (chosen == null) return max;
+            const t = Math.min(Math.max(chosen, w.start), max);
+            return max - t < 60 ? max : t;
         }
 
         _renderGenError(host) {
@@ -992,7 +1089,7 @@
 
         async generate() {
             if (this.generating) return;
-            const war = (this.wars || []).find((w) => String(w.id) === String(this.selectedWarId));
+            let war = (this.wars || []).find((w) => String(w.id) === String(this.selectedWarId));
             if (!war) return;
             this.generating = true;
             this.result = null;
@@ -1003,26 +1100,47 @@
             try {
                 this._showProgress("Fetching war summary…", 0, true);
                 this.setStatus("Fetching war summary…");
-                const report = await this.svc.loadReport(war.id);
+                if (war.running) {
+                    const fresh = (await this.svc.loadWars()).find((w) => w.id === war.id);
+                    if (fresh) war = fresh;
+                }
+                const cut = this._cutFor(war);
+                const full = !war.running && cut >= war.end;
+                const report = war.running ? null : await this.svc.loadReport(war.id);
+                const ourMembers = war.running ? await this.svc.loadMembers(null) : null;
+                const enemyMembers = war.running ? await this.svc.loadMembers(war.enemyId) : null;
 
                 this._showProgress("Reading attack log…", 0, true);
                 const turtleMinutes = this.turtleMinutes;
-                const fetched = await this.svc.loadAttacks(war.start - turtleMinutes * 60, war.end, (page, total) => {
+                const fetched = await this.svc.loadAttacks(war.start - turtleMinutes * 60, cut, (page, total) => {
                     this._showProgress(
                         `Reading attack log — page <b>${page}</b>, <b>${fmt.num(total)}</b> attacks so far…`,
                         0, true);
                     this.setStatus(`Page ${page} · ${fmt.num(total)} attacks…`);
                 });
 
-                const attacks = fetched.filter((a) => a.started >= war.start);
-                if (attacks.length === 0) {
+                const attacks = fetched.filter((a) => a.started >= war.start && a.started <= cut);
+                if (attacks.length === 0 && full) {
                     this.genError = "expired";
                     this.setStatus("No attack log for this war.");
                     return;
                 }
-                this.result = this.svc.aggregate(report, fetched, this.svc.ourFaction.id, war.start);
+                const live = war.running && Math.floor(Date.now() / 1000) - cut < 300;
+                this.result = this.svc.aggregate(report, fetched, this.svc.ourFaction.id, war.start, {
+                    endTs: cut,
+                    logMode: !full,
+                    war,
+                    ourName: this.svc.ourFaction.name,
+                    ourMembers,
+                    enemyMembers,
+                    liveScores: live ? { our: war.ourScore, enemy: war.enemyScore } : null,
+                });
                 this.result._attackCount = attacks.length;
                 this.result._warId = war.id;
+                this.result._cut = cut;
+                this.result._running = war.running;
+                this.result._partial = !war.running && !full;
+                this.result._warEnd = war.end;
                 this.result._turtleMinutes = turtleMinutes;
                 this.result._elapsed = Math.round((Date.now() - t0) / 1000);
                 this.setStatus(`Done — ${fmt.num(attacks.length)} attacks in ${this.result._elapsed}s.`);
@@ -1075,7 +1193,8 @@
                 x.name, x.id, x.level || "", x.warHits, x.outHits, x.warHits + x.outHits,
                 Math.round(x.respect * 100) / 100, x.faced, x.hitBack, x.defended, x.ownHits, x.ownHosps,
             ]);
-            downloadCSV(`war-report-${r._warId}.csv`, headers, rows);
+            const until = r._partial || r._running ? "-until-" + new Date(r._cut * 1000).toISOString().slice(0, 16).replace(/[-:T]/g, "") : "";
+            downloadCSV(`war-report-${r._warId}${until}.csv`, headers, rows);
         }
 
         _detailList(x, k) {
@@ -1123,8 +1242,14 @@
         _renderResult(host) {
             const r = this.result;
             const our = r.our, enemy = r.enemy;
-            const won = r.winner == null ? "draw" : (r.winner === our.id ? "won" : "lost");
-            const badge = won === "won" ? "WON" : won === "lost" ? "LOST" : "DRAW";
+            const won = r._running ? "running" : r.winner == null ? "draw" : (r.winner === our.id ? "won" : "lost");
+            const badge = won === "running" ? "RUNNING" : won === "won" ? "WON" : won === "lost" ? "LOST" : "DRAW";
+            const scoreNote = r.logMode ? (r.liveScores ? "live score" : "score from attack log") : "";
+            const windowText = r._running
+                ? `${fmt.dateTime(r.start)} → now (${fmt.dateTime(r._cut)}) · ${fmt.dur(r._cut - r.start)} so far`
+                : r._partial
+                    ? `${fmt.dateTime(r.start)} → <b>${fmt.dateTime(r._cut)}</b> · ${fmt.dur(r._cut - r.start)} of ${fmt.dur(r._warEnd - r.start)} (war ended ${fmt.dateTime(r._warEnd)})`
+                    : `${fmt.dateTime(r.start)} → ${fmt.dateTime(r.end)} · ${fmt.dur(r.end - r.start)}`;
 
             const rows = this._sortRows(our.rows);
             const tot = our.rows.reduce((acc, x) => {
@@ -1173,9 +1298,8 @@
                 <div class="twr-outcome">
                     <span class="twr-badge ${won}">${badge}</span>
                     <span class="twr-score">${escapeHtml(our.name)} ${fmt.num(our.score)}
-                        &ndash; ${fmt.num(enemy.score)} ${escapeHtml(enemy.name)}</span>
-                    <span class="twr-sub">${fmt.dateTime(r.start)} → ${fmt.dateTime(r.end)}
-                        · ${fmt.dur(r.end - r.start)}${r.forfeit ? " · forfeit" : ""}
+                        &ndash; ${fmt.num(enemy.score)} ${escapeHtml(enemy.name)}${scoreNote ? ` <span class="twr-sub">(${scoreNote})</span>` : ""}</span>
+                    <span class="twr-sub">${windowText}${r.forfeit ? " · forfeit" : ""}
                         · ${fmt.num(r._attackCount)} attacks read${r._turtleMinutes ? ` · turtle from ${r._turtleMinutes} min before` : ""}</span>
                 </div>
 
@@ -1209,9 +1333,9 @@
                 </table>
 
                 <div class="twr-sech">Enemy — ${escapeHtml(enemy.name)} (summary only)</div>
-                <p class="twr-sub" style="margin:0 0 6px">
-                    Enemy attack logs aren't readable via the API — only their official war
-                    tally (attacks + score) is available.</p>
+                <p class="twr-sub" style="margin:0 0 6px">${r.logMode
+                    ? "Built from your attack log: each enemy member's successful war hits on your members, and the respect for them, up to the chosen time."
+                    : "Enemy attack logs aren't readable via the API — only their official war tally (attacks + score) is available."}</p>
                 <table id="twr-enemy">
                     <thead><tr>
                         <th class="twr-nosort">Member</th>

@@ -1,6 +1,6 @@
 # Torn War Report
 
-A [Torn City](https://www.torn.com) userscript that builds a **per-member ranked-war report** for your own faction. Pick any of your faction's finished wars and see, for every member:
+A [Torn City](https://www.torn.com) userscript that builds a **per-member ranked-war report** for your own faction. Pick a finished or a **running** war — and, if you like, an earlier end time — and see, for every member:
 
 - **War hits** — successful ranked-war attacks
 - **Outside hits** — successful non-war attacks made during the war window
@@ -14,9 +14,9 @@ Works on desktop browsers (Tampermonkey / Violentmonkey) and inside **Torn PDA**
 
 ## What it does
 
-1. Lists your faction's **finished** ranked wars (`/faction/rankedwars`).
-2. On the war you pick, pulls the official war report (`/faction/{id}/rankedwarreport`) for scores and the enemy summary.
-3. Reads the **whole faction attack log** for the war window (`/faction/attacks`), paged 100 at a time, and folds it into a per-member table.
+1. Lists your faction's ranked wars (`/faction/rankedwars`), finished and running.
+2. For a finished war with the full window, pulls the official war report (`/faction/{id}/rankedwarreport`) for scores and the enemy summary.
+3. Reads the faction attack log from the war start to the chosen end time (`/faction/attacks`), paged 100 at a time, and folds it into a per-member table.
 4. Splits every attack into **war vs outside** (via the `is_ranked_war` flag) and **outgoing vs incoming**, so you get both what each member dealt out and what they took.
 
 The numbers are cross-checked against Torn's official report: per-member war-hit counts and respect match the report exactly.
@@ -39,6 +39,14 @@ The numbers are cross-checked against Torn's official report: per-member war-hit
 Click any column header to sort. A totals row sums the whole faction.
 
 **Export CSV** (above the table) saves the table in the current sort order. In Torn PDA the button is **Copy table** and copies the table to the clipboard as tab-separated text (paste into a spreadsheet).
+
+**Until** (next to the war picker) sets the end time of the report: any time between the war start and the war end, or now for a running war. The default is the war end (or now). Only attacks up to this time count.
+
+**Running wars and earlier end times.** A running war has no official report yet, and the official report always covers the whole war. So for a running war, or for a finished war with an earlier **Until** time:
+
+- the scores are the live scores from the war list (running war, end time = now), or the sum of war-hit respect from the attack log up to the end time;
+- the enemy section is built from your attack log: each enemy member's successful war hits on your members and the respect for them;
+- members who did not attack yet still show (from the faction member lists).
 
 **Turtle: include N min before war** (next to Generate) widens the window for the Turtle column only. Factions often start to turtle just before the war, so the enemy can't hit them in the first minutes. Set N, then generate the report again. Pre-war attacks count only for Turtle and show as `pre-war` in the attack list.
 
