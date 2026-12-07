@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Report
 // @namespace    https://github.com/eugene-torn-scripts/torn-war-report
-// @version      1.7.1
+// @version      1.7.2
 // @description  Per-member ranked-war report for your faction — war hits, outside hits, respect, assists, failed attacks, own-faction (turtle) hits incl. stealthed ones, and how many times each member was hit back. Pick a finished or running war and an end time in TCT; choose which columns to show.
 // @author       lannav
 // @match        https://www.torn.com/*
@@ -39,7 +39,7 @@
     //  CONSTANTS & CONFIG
     // ════════════════════════════════════════════════════════════
 
-    const VERSION = "1.7.1";
+    const VERSION = "1.7.2";
 
     const API_BASE = "https://api.torn.com/v2";
     // Pace requests well under Torn's 100/min ceiling. A full war is many
@@ -75,6 +75,43 @@
 
     const FAILED_RESULTS = new Set(["Lost", "Stalemate", "Escape", "Timeout", "Interrupted", "None"]);
     const ATTACK_END_GRACE = 300;
+    const CHAIN_BONUS_HITS = new Set([10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000]);
+    const RESPECT_MODIFIERS = ["fair_fight", "war", "retaliation", "group", "overseas", "chain", "warlord"];
+
+    function modifierProduct(a) {
+        const m = a.modifiers || {};
+        let x = 1;
+        for (const k of RESPECT_MODIFIERS) x *= Number(m[k]) || 1;
+        return x;
+    }
+
+    function median(list) {
+        const v = [...list].sort((p, q) => p - q);
+        const mid = Math.floor(v.length / 2);
+        return v.length % 2 ? v[mid] : (v[mid - 1] + v[mid]) / 2;
+    }
+
+    function respectEstimator(attacks) {
+        const base = new Map();
+        for (const a of attacks) {
+            if (!a.defender || !(a.respect_gain > 0) || !WIN_RESULTS.has(a.result) || CHAIN_BONUS_HITS.has(a.chain)) continue;
+            const mult = modifierProduct(a);
+            if (!(mult > 0)) continue;
+            const list = base.get(a.defender.id) || [];
+            list.push(a.respect_gain / mult);
+            base.set(a.defender.id, list);
+        }
+        const cache = new Map();
+        return (a) => {
+            const gain = a.respect_gain || 0;
+            const warMod = Number((a.modifiers || {}).war) || 1;
+            if (gain > 0 || !a.is_ranked_war || !WIN_RESULTS.has(a.result) || warMod <= 1 || !a.defender) return { value: gain, estimated: false };
+            const list = base.get(a.defender.id);
+            if (!list) return { value: 0, estimated: false };
+            if (!cache.has(a.defender.id)) cache.set(a.defender.id, median(list));
+            return { value: cache.get(a.defender.id) * modifierProduct(a), estimated: true };
+        };
+    }
 
     const IS_PDA = typeof PDA_httpGet === "function";
     const GM_XHR = (typeof GM_xmlhttpRequest !== "undefined") ? GM_xmlhttpRequest : null;
@@ -401,7 +438,7 @@
                     r = {
                         id, name: name || String(id), level: level || 0,
                         warHits: 0, warAtt: 0, outHits: 0, outAtt: 0, respect: 0,
-                        assists: 0, failed: 0,
+                        assists: 0, failed: 0, respectEst: 0,
                         faced: 0, hitBack: 0, defended: 0,
                         ownHits: 0, ownHosps: 0, anonHits: 0,
                         lists: { war: [], outside: [], assist: [], failed: [], faced: [], own: [], anon: [] },
@@ -417,6 +454,7 @@
             // the sampled attack pages still appear (with report war counts).
             for (const m of ourReport.members || []) row(m.id, m.name, m.level);
 
+            const respectOf = respectEstimator(attacks);
             for (const a of attacks) {
                 if (a.started > endTs) continue;
                 const atk = a.attacker;
@@ -427,9 +465,10 @@
                 const preWar = warStart != null && a.started < warStart;
                 const anon = !atk && defOurs && !a.is_ranked_war;
                 if (preWar && (a.started < turtleFrom || !((atkOurs && defOurs) || anon))) continue;
+                const resp = respectOf(a);
                 const item = {
                     code: a.code, started: a.started, result: a.result, win, preWar,
-                    war: !!a.is_ranked_war, respect: a.respect_gain || 0, stealth: !!a.is_stealthed,
+                    war: !!a.is_ranked_war, respect: resp.value, est: resp.estimated, stealth: !!a.is_stealthed,
                     atk: atk ? { id: atk.id, name: atk.name } : null,
                     def: def ? { id: def.id, name: def.name } : null,
                 };
@@ -463,19 +502,20 @@
                     if (win) r.lists[a.is_ranked_war ? "war" : "outside"].push(item);
                     if (a.result === "Assist") { r.assists++; r.lists.assist.push(item); }
                     else if (FAILED_RESULTS.has(a.result)) { r.failed++; r.lists.failed.push(item); }
-                    if (win && typeof a.respect_gain === "number") r.respect += a.respect_gain;
-                    if (win && a.is_ranked_war) ourWarRespect += a.respect_gain || 0;
+                    if (win) r.respect += resp.value;
+                    if (win && resp.estimated) r.respectEst++;
+                    if (win && a.is_ranked_war) ourWarRespect += resp.value;
                 }
 
                 if (defOurs && win && a.is_ranked_war && atk && atk.faction && atk.faction.id === enemyReport.id) {
                     const t = enemyTally.get(atk.id) || { id: atk.id, name: atk.name, level: atk.level, attacks: 0, score: 0 };
                     t.attacks++;
-                    t.score += a.respect_gain || 0;
+                    t.score += resp.value;
                     enemyTally.set(atk.id, t);
                 }
                 if (defOurs && win && a.is_ranked_war && !atk) {
                     stealthTally.attacks++;
-                    stealthTally.score += a.respect_gain || 0;
+                    stealthTally.score += resp.value;
                 }
 
                 const fromEnemy = !!a.is_ranked_war || !!(atk && atk.faction && atk.faction.id === enemyReport.id);
@@ -794,7 +834,10 @@
         { k: "outside", label: "Outside hits", hint: "Successful non-war attacks during the war window", val: (x) => x.outHits },
         { k: "total", label: "Total hits", hint: "War + outside successful attacks", val: (x) => x.warHits + x.outHits },
         { k: "respect", label: "Respect", hint: "Respect gained from successful attacks", val: (x) => x.respect,
-            html: (x) => fmt.respect(x.respect), csv: (x) => [Math.round(x.respect * 100) / 100] },
+            html: (x) => x.respectEst
+                ? `<span title="Includes ${x.respectEst} war hit(s) that Torn logged with 0 respect; their respect is estimated from other hits on the same defender">≈${fmt.respect(x.respect)}</span>`
+                : fmt.respect(x.respect),
+            csv: (x) => [Math.round(x.respect * 100) / 100] },
         { k: "assists", label: "Assists", hint: "Own attacks that ended as an assist (someone else made the final hit)", val: (x) => x.assists },
         { k: "failed", label: "Failed", hint: "Own attacks that did not win: Lost, Stalemate, Escape, Timeout, Interrupted", val: (x) => x.failed },
         { k: "faced", label: "Attacked", hint: "Times the enemy attacked this member (ranked-war attacks, stealthed ones included)", val: (x) => x.faced },
@@ -1280,7 +1323,7 @@
                     <td>${who(a.def)}</td>
                     <td class="${a.win ? "twr-win" : "twr-loss"}">${escapeHtml(a.result)}</td>
                     <td>${a.preWar ? "pre-war" : a.war ? "war" : "outside"}${a.stealth ? ` <span class="twr-sub">stealth</span>` : ""}</td>
-                    <td>${a.respect ? a.respect.toFixed(2) : "—"}</td>
+                    <td>${a.respect ? `${a.est ? "≈" : ""}${a.respect.toFixed(2)}${a.est ? ` <span class="twr-sub">est.</span>` : ""}` : "—"}</td>
                     <td><a class="twr-a" href="https://www.torn.com/loader.php?sid=attackLog&ID=${encodeURIComponent(a.code)}" target="_blank">log</a></td>
                 </tr>`).join("");
             return `
@@ -1318,7 +1361,7 @@
             }
             if (this.detail && !cols.some((c) => c.k === this.detail.key)) this.detail = null;
             const rows = this._sortRows(our.rows);
-            const SUM = ["warHits", "outHits", "respect", "assists", "failed", "faced", "hitBack", "defended", "ownHits", "ownHosps", "anonHits"];
+            const SUM = ["warHits", "outHits", "respect", "assists", "failed", "faced", "hitBack", "defended", "ownHits", "ownHosps", "anonHits", "respectEst"];
             const tot = { name: "Total" };
             for (const f of SUM) tot[f] = our.rows.reduce((acc, x) => acc + (x[f] || 0), 0);
             const show = (c, x) => c.html ? c.html(x) : fmt.num(c.val(x));

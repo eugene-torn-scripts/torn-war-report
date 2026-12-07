@@ -88,7 +88,8 @@ Get a key at **Settings → API** on torn.com. The key is stored only in your br
 - **About the last year only.** Torn keeps roughly the last **365 days** of the faction attack log. Wars older than that return an empty log and can't be rebuilt into a report, so the picker only lists wars recent enough to fetch. The official score summary still exists for older wars, but the per-member hit/hit-back detail is gone.
 - **A full war is slow.** The attack log is read in pages of 100, paced to stay under Torn's 100-requests-per-minute ceiling. A busy war is a few thousand attacks (~30 pages, roughly 20–40 seconds). If Torn rate-limits (error 5) the fetch pauses 60 seconds with a visible countdown and resumes exactly where it stopped. Keep the panel open until it finishes.
 - **War vs outside** relies on Torn's `is_ranked_war` flag.
-- **Checked on real data.** 15 finished wars of one faction (Jan–Dec 2026): per-member war hits and respect match the official report in 14 wars; in 1 war two members have about 1% more respect in the official report than in the attack log. Enemy war hits rebuilt from the attack log match the official report in all 15 wars.
+- **Respect estimate.** Torn sometimes logs a won war hit with 0 respect, but the official report counts respect for it. The script then estimates the respect from other hits on the same defender (base respect × the hit's modifiers) and shows the value with `≈`. In the real-data check, this estimate matched the official report to 0.01 respect.
+- **Checked on real data.** 15 finished wars of one faction (Jan–Dec 2026): per-member war hits and respect match the official report in all 15 wars. Enemy war hits and score rebuilt from the attack log match the official report in all 15 wars (score ±1 from rounding).
 
 ---
 
