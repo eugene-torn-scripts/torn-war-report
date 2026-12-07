@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Report
 // @namespace    https://github.com/eugene-torn-scripts/torn-war-report
-// @version      1.7.0
+// @version      1.7.1
 // @description  Per-member ranked-war report for your faction — war hits, outside hits, respect, assists, failed attacks, own-faction (turtle) hits incl. stealthed ones, and how many times each member was hit back. Pick a finished or running war and an end time in TCT; choose which columns to show.
 // @author       lannav
 // @match        https://www.torn.com/*
@@ -39,7 +39,7 @@
     //  CONSTANTS & CONFIG
     // ════════════════════════════════════════════════════════════
 
-    const VERSION = "1.6.0";
+    const VERSION = "1.7.1";
 
     const API_BASE = "https://api.torn.com/v2";
     // Pace requests well under Torn's 100/min ceiling. A full war is many
@@ -74,7 +74,7 @@
     };
 
     const FAILED_RESULTS = new Set(["Lost", "Stalemate", "Escape", "Timeout", "Interrupted", "None"]);
-    const MAX_STEALTH_LOOKUPS = 120;
+    const ATTACK_END_GRACE = 300;
 
     const IS_PDA = typeof PDA_httpGet === "function";
     const GM_XHR = (typeof GM_xmlhttpRequest !== "undefined") ? GM_xmlhttpRequest : null;
@@ -376,30 +376,6 @@
             return [...byId.values()];
         }
 
-        async revealStealthed(attacks, ourFactionId, onStep) {
-            const ours = (p) => !!(p && p.faction && p.faction.id === ourFactionId);
-            const hidden = attacks.filter((a) => !a.attacker && ours(a.defender) && !a.is_ranked_war && WIN_RESULTS.has(a.result));
-            const byId = new Map(attacks.map((a) => [a.id, a]));
-            const todo = hidden.slice(0, MAX_STEALTH_LOOKUPS);
-            let found = 0;
-            const done = new Set();
-            for (let i = 0; i < todo.length; i++) {
-                const a = todo[i];
-                if (done.has(a.id)) continue;
-                onStep?.(i + 1, todo.length);
-                const d = await this.api.get("/faction/attacks", { filters: "outgoing", limit: ATTACKS_PAGE_LIMIT, sort: "ASC", from: a.started - 1, to: a.started + 60 });
-                for (const o of d.attacks || []) {
-                    const t = byId.get(o.id);
-                    if (!t || t.attacker || !o.attacker) continue;
-                    t.attacker = o.attacker;
-                    done.add(o.id);
-                    found++;
-                }
-                done.add(a.id);
-            }
-            return { hidden: hidden.length, checked: todo.length, found };
-        }
-
         // Reduce report + attack log into per-member rows for our side, plus
         // an enemy summary. With the full window of a finished war the enemy
         // summary is the official report; for a running war or an earlier end
@@ -414,6 +390,8 @@
             const enemyReport = reportFactions.find((f) => f.id !== ourFactionId)
                 || { id: o.war && o.war.enemyId, name: o.war && o.war.enemyName, members: o.enemyMembers || [] };
             const enemyTally = new Map();
+            const stealthTally = { id: 0, name: "Stealthed attackers", level: null, stealth: true, attacks: 0, score: 0 };
+            const turtleFrom = o.turtleFrom != null ? o.turtleFrom : warStart;
             let ourWarRespect = 0;
 
             const rows = new Map(); // memberId -> row
@@ -448,7 +426,7 @@
                 const defOurs = !!(def && def.faction && def.faction.id === ourFactionId);
                 const preWar = warStart != null && a.started < warStart;
                 const anon = !atk && defOurs && !a.is_ranked_war;
-                if (preWar && !(atkOurs && defOurs) && !anon) continue;
+                if (preWar && (a.started < turtleFrom || !((atkOurs && defOurs) || anon))) continue;
                 const item = {
                     code: a.code, started: a.started, result: a.result, win, preWar,
                     war: !!a.is_ranked_war, respect: a.respect_gain || 0, stealth: !!a.is_stealthed,
@@ -495,6 +473,10 @@
                     t.score += a.respect_gain || 0;
                     enemyTally.set(atk.id, t);
                 }
+                if (defOurs && win && a.is_ranked_war && !atk) {
+                    stealthTally.attacks++;
+                    stealthTally.score += a.respect_gain || 0;
+                }
 
                 const fromEnemy = !!a.is_ranked_war || !!(atk && atk.faction && atk.faction.id === enemyReport.id);
                 if (defOurs && fromEnemy) {
@@ -515,6 +497,7 @@
                 const byId = new Map((enemyReport.members || []).map((m) => [m.id, { id: m.id, name: m.name, level: m.level, attacks: 0, score: 0 }]));
                 for (const t of enemyTally.values()) byId.set(t.id, { ...(byId.get(t.id) || {}), ...t });
                 enemyRows = [...byId.values()];
+                if (stealthTally.attacks) enemyRows.push(stealthTally);
                 ourScore = o.liveScores ? o.liveScores.our : Math.round(ourWarRespect);
                 enemyScore = o.liveScores ? o.liveScores.enemy : Math.round(enemyRows.reduce((s2, m) => s2 + m.score, 0));
             } else {
@@ -817,11 +800,11 @@
         { k: "faced", label: "Attacked", hint: "Times the enemy attacked this member (ranked-war attacks, stealthed ones included)", val: (x) => x.faced },
         { k: "hitback", label: "Hit", hint: "Times the enemy successfully hit this member", val: (x) => x.hitBack },
         { k: "defended", label: "Defended", hint: "Times this member fought off an enemy attacker", val: (x) => x.defended },
-        { k: "own", label: "Turtle", hint: "Successful attacks on own faction members (turtling) / of those, hospitalizations. Stealthed ones are included when the faction log shows the attacker.",
+        { k: "own", label: "Turtle", hint: "Successful attacks on own faction members (turtling) / of those, hospitalizations. Stealthed ones are included: the faction log shows your own members' names.",
             val: (x) => x.ownHits,
             html: (x) => `${fmt.num(x.ownHits)}${x.ownHosps ? ` <span class="twr-sub">/ ${fmt.num(x.ownHosps)} hosp</span>` : ""}`,
             csvHead: ["Turtle hits", "Turtle hosps"], csv: (x) => [x.ownHits, x.ownHosps] },
-        { k: "anon", label: "Anon", hint: "Successful non-war hits on this member by a hidden (stealthed) attacker — shown as 'someone'. Possible turtle hits whose attacker the faction log does not show.", val: (x) => x.anonHits },
+        { k: "anon", label: "Anon", hint: "Successful non-war hits on this member by a hidden (stealthed) attacker — shown as 'someone'. Your own members' stealthed attacks show their name in the faction log, so these are players outside your faction.", val: (x) => x.anonHits },
     ];
 
     function loadColumns() {
@@ -1187,17 +1170,13 @@
 
                 this._showProgress("Reading attack log…", 0, true);
                 const turtleMinutes = this.turtleMinutes;
-                const fetched = await this.svc.loadAttacks(war.start - turtleMinutes * 60, cut, (page, total) => {
+                const fetched = await this.svc.loadAttacks(war.start - turtleMinutes * 60, cut + ATTACK_END_GRACE, (page, total) => {
                     this._showProgress(
                         `Reading attack log — page <b>${page}</b>, <b>${fmt.num(total)}</b> attacks so far…`,
                         0, true);
                     this.setStatus(`Page ${page} · ${fmt.num(total)} attacks…`);
                 });
 
-                const stealth = await this.svc.revealStealthed(fetched.filter((a) => a.started <= cut), this.svc.ourFaction.id, (i, n) => {
-                    this._showProgress(`Checking stealthed hits on your members — <b>${i}</b> of <b>${n}</b>…`, Math.round(i / n * 100), false);
-                    this.setStatus(`Stealthed hits ${i}/${n}…`);
-                });
                 const attacks = fetched.filter((a) => a.started >= war.start && a.started <= cut);
                 if (attacks.length === 0 && full) {
                     this.genError = "expired";
@@ -1207,6 +1186,7 @@
                 const live = war.running && Math.floor(Date.now() / 1000) - cut < 300;
                 this.result = this.svc.aggregate(report, fetched, this.svc.ourFaction.id, war.start, {
                     endTs: cut,
+                    turtleFrom: war.start - turtleMinutes * 60,
                     logMode: !full,
                     war,
                     ourName: this.svc.ourFaction.name,
@@ -1221,7 +1201,6 @@
                 this.result._partial = !war.running && !full;
                 this.result._warEnd = war.end;
                 this.result._turtleMinutes = turtleMinutes;
-                this.result._stealth = stealth;
                 this.result._elapsed = Math.round((Date.now() - t0) / 1000);
                 this.setStatus(`Done — ${fmt.num(attacks.length)} attacks in ${this.result._elapsed}s.`);
             } catch (e) {
@@ -1331,10 +1310,6 @@
                 : r._partial
                     ? `${fmt.dateTime(r.start)} → <b>${fmt.dateTime(r._cut)}</b> · ${fmt.dur(r._cut - r.start)} of ${fmt.dur(r._warEnd - r.start)} (war ended ${fmt.dateTime(r._warEnd)})`
                     : `${fmt.dateTime(r.start)} → ${fmt.dateTime(r.end)} · ${fmt.dur(r.end - r.start)}`) + " TCT";
-            const st = r._stealth;
-            const stealthText = st && st.hidden
-                ? ` · ${fmt.num(st.hidden)} stealthed hits on members, ${fmt.num(st.found)} matched to own members${st.checked < st.hidden ? ` (checked first ${fmt.num(st.checked)})` : ""}`
-                : "";
 
             const cols = this._visibleColumns();
             if (this.sortBy !== "name" && !cols.some((c) => c.k === this.sortBy)) {
@@ -1369,7 +1344,7 @@
                 .sort((a, b) => (b.attacks || 0) - (a.attacks || 0))
                 .map((m) => `
                     <tr class="twr-row">
-                        <td>${escapeHtml(m.name)} <span class="twr-sub">L${m.level || "?"}</span></td>
+                        <td>${m.stealth ? `<span class="twr-sub">${escapeHtml(m.name)} (hidden by stealth)</span>` : `${escapeHtml(m.name)} <span class="twr-sub">L${m.level || "?"}</span>`}</td>
                         <td>${fmt.num(m.attacks)}</td>
                         <td>${fmt.respect(m.score)}</td>
                     </tr>`).join("");
@@ -1380,7 +1355,7 @@
                     <span class="twr-score">${escapeHtml(our.name)} ${fmt.num(our.score)}
                         &ndash; ${fmt.num(enemy.score)} ${escapeHtml(enemy.name)}${scoreNote ? ` <span class="twr-sub">(${scoreNote})</span>` : ""}</span>
                     <span class="twr-sub">${windowText}${r.forfeit ? " · forfeit" : ""}
-                        · ${fmt.num(r._attackCount)} attacks read${r._turtleMinutes ? ` · turtle from ${r._turtleMinutes} min before` : ""}${stealthText}</span>
+                        · ${fmt.num(r._attackCount)} attacks read${r._turtleMinutes ? ` · turtle from ${r._turtleMinutes} min before` : ""}</span>
                 </div>
 
                 <div class="twr-sech twr-sech-row">Your faction — per member
@@ -1403,7 +1378,7 @@
 
                 <div class="twr-sech">Enemy — ${escapeHtml(enemy.name)} (summary only)</div>
                 <p class="twr-sub" style="margin:0 0 6px">${r.logMode
-                    ? "Built from your attack log: each enemy member's successful war hits on your members, and the respect for them, up to the chosen time."
+                    ? "Built from your attack log: each enemy member's successful war hits on your members, and the respect for them, up to the chosen time. Stealthed enemy hits hide the attacker, so they are in one 'Stealthed attackers' row."
                     : "Enemy attack logs aren't readable via the API — only their official war tally (attacks + score) is available."}</p>
                 <table id="twr-enemy">
                     <thead><tr>

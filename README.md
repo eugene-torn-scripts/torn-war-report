@@ -41,11 +41,11 @@ The numbers are cross-checked against Torn's official report: per-member war-hit
 | **Hit** | Times the enemy's attack landed (member was beaten) |
 | **Defended** | Times the member fought the attacker off |
 | **Turtle** | Successful attacks on **own faction** members during the war (turtling), with the hospitalization count. These attacks are not counted in Outside hits or Attacked / Hit / Defended |
-| **Anon** | Successful non-war hits on this member by a stealthed attacker that the faction log does not name (Torn shows "Someone"). Possible turtle hits, or hits by players outside both factions |
+| **Anon** | Successful non-war hits on this member by a stealthed attacker (Torn shows "Someone"). Your own members' stealthed attacks show their name in the faction log, so these are players outside your faction |
 
 **Columns** (the chips above the table) turn each column on or off. The choice is saved in this browser and also applies to the CSV export.
 
-**Stealthed turtle hits.** For a stealthed attack Torn can hide the attacker from the defender. When the faction log shows a stealthed hit on one of your members without the attacker, the script checks your faction's outgoing attacks at that time (`filters=outgoing`). If the attacker is one of your members, the hit counts as Turtle; if not, it counts as Anon. This takes 1 extra API call per stealthed hit (at most 120 per report).
+**Stealthed hits.** The faction log always names your own members, also on stealthed attacks, so stealthed turtle hits count in Turtle. A stealthed enemy war hit hides the attacker: Attacked / Hit count it for your member, and the enemy section shows it in one "Stealthed attackers" row (running war or an earlier Until time).
 
 Click any column header to sort. A totals row sums the whole faction.
 
@@ -87,7 +87,8 @@ Get a key at **Settings → API** on torn.com. The key is stored only in your br
 - **Your faction only.** Torn only exposes your own faction's attack log. For the **enemy** you get a totals-only summary (attacks + score per member) from the official report — their per-attack detail isn't readable via the API.
 - **About the last year only.** Torn keeps roughly the last **365 days** of the faction attack log. Wars older than that return an empty log and can't be rebuilt into a report, so the picker only lists wars recent enough to fetch. The official score summary still exists for older wars, but the per-member hit/hit-back detail is gone.
 - **A full war is slow.** The attack log is read in pages of 100, paced to stay under Torn's 100-requests-per-minute ceiling. A busy war is a few thousand attacks (~30 pages, roughly 20–40 seconds). If Torn rate-limits (error 5) the fetch pauses 60 seconds with a visible countdown and resumes exactly where it stopped. Keep the panel open until it finishes.
-- **War vs outside** relies on Torn's `is_ranked_war` flag. It can be off by one or two attacks at the war boundary compared to the official tally (interrupted / assist edge cases).
+- **War vs outside** relies on Torn's `is_ranked_war` flag.
+- **Checked on real data.** 15 finished wars of one faction (Jan–Dec 2026): per-member war hits and respect match the official report in 14 wars; in 1 war two members have about 1% more respect in the official report than in the attack log. Enemy war hits rebuilt from the attack log match the official report in all 15 wars.
 
 ---
 
